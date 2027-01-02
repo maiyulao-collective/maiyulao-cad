@@ -16,6 +16,13 @@ mod classes;
 mod generators;
 #[path = "compiler_ts.rs"]
 mod ts;
+pub(crate) use ts::{MAX_AST_DEPTH, ast_depth_overflow, source_depth_overflow};
+// The bare bracket counter and its limit stay reachable for the scanner's unit
+// tests only: every production entry point (compile, preflight) goes through
+// `source_depth_overflow`, which also bounds zero-bracket chains. Re-exporting
+// them unconditionally trips `-D unused-imports` / `-D dead-code` in non-test
+// builds (cargo build, the PyO3 wheel, the CLI).
+#[cfg(test)]
 pub(crate) use ts::{MAX_SOURCE_NESTING, nesting_overflow};
 
 /// Stack a compiler step must find left before it recurses into a deeper AST
@@ -25,6 +32,13 @@ pub(crate) use ts::{MAX_SOURCE_NESTING, nesting_overflow};
 const STACK_RED_ZONE: usize = 256 * 1024;
 #[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
 const STACK_SEGMENT: usize = 4 * 1024 * 1024;
+/// Minimum headroom reserved before handing source to SWC's parser and
+/// dropping the resulting AST, so even a 2 MiB native thread moves parse/drop
+/// onto an 8 MiB heap segment.
+#[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
+const PARSE_RED_ZONE: usize = 2 * 1024 * 1024;
+#[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
+const PARSE_SEGMENT: usize = 8 * 1024 * 1024;
 
 /// `f(arg)` run on a fresh heap-allocated stack segment when this thread has
 /// less than [`STACK_RED_ZONE`] left, else `arg` handed back so the caller goes
@@ -34,6 +48,33 @@ const STACK_SEGMENT: usize = 4 * 1024 * 1024;
 /// admits would exhaust a 2 MiB thread. This is the same crate and platform
 /// gate SWC's parser uses for its own recursive descent; where stacks cannot
 /// grow, the source nesting limit is the only bound.
+#[inline]
+pub(crate) fn with_compiler_stack<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
+    {
+        return stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT, f);
+    }
+    #[cfg(any(target_arch = "wasm32", target_arch = "arm"))]
+    {
+        f()
+    }
+}
+
+/// Run SWC parsing, depth checking, and AST dropping on a generous heap stack
+/// segment so 2 MiB worker/test threads cannot overflow inside SWC rules that
+/// do not invoke `stacker` at every recursion step.
+#[inline]
+pub(crate) fn with_parse_stack<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
+    {
+        return stacker::maybe_grow(PARSE_RED_ZONE, PARSE_SEGMENT, f);
+    }
+    #[cfg(any(target_arch = "wasm32", target_arch = "arm"))]
+    {
+        f()
+    }
+}
+
 #[inline]
 fn fresh_stack_if_low<T, R>(arg: T, f: impl FnOnce(T) -> R) -> std::result::Result<R, T> {
     #[cfg(not(any(target_arch = "wasm32", target_arch = "arm")))]
@@ -208,12 +249,18 @@ pub fn required_libraries(source: &str) -> Vec<String> {
 pub fn probe_as_entry(source: &str, entry: &str, params: &[String]) -> Option<String> {
     let map: Lrc<SourceMap> = Default::default();
     let file = map.new_source_file(FileName::Custom("agent-program.js".into()).into(), source.to_owned());
-    if ts::nesting_overflow(source, ts::MAX_SOURCE_NESTING).is_some() {
+    // Same pre-SWC gate as compile and preflight, so a zero-bracket chain
+    // (`x => x => ...`, `!!!x`, `1 + 1 + ...`) is refused here too instead of
+    // reaching SWC's recursive descent.
+    if ts::source_depth_overflow(source).is_some() {
         return None;
     }
     let syntax = Syntax::Es(EsSyntax { allow_return_outside_function: true, ..Default::default() });
     let mut parser = Parser::new_from(Lexer::new(syntax, Default::default(), StringInput::from(&*file), None));
-    let module = parser.parse_module().ok()?;
+    let module = with_parse_stack(|| parser.parse_module()).ok()?;
+    if ts::ast_depth_overflow(&module, file.start_pos.0, ts::MAX_AST_DEPTH).is_some() {
+        return None;
+    }
     if !parser.take_errors().is_empty() {
         return None;
     }
@@ -1168,10 +1215,11 @@ fn compile_inner(
                 let p = map.lookup_char_pos(swc_common::BytePos(file.start_pos.0 + offset as u32));
                 let col = p.col.0 + 1;
                 bail!(
-                    "TS_PROGRAM {}:{}: SyntaxError: brackets nest deeper than {} levels here; the parser would exhaust its stack. Flatten the expression or move inner parts into named helpers{}",
+                    "TS_PROGRAM {}:{}: SyntaxError: source or expression nests deeper than {} levels (or {} AST levels) here; the parser would exhaust its stack. Flatten the expression or move inner parts into named helpers{}",
                     p.line,
                     col,
                     ts::MAX_SOURCE_NESTING,
+                    ts::MAX_AST_DEPTH,
                     format_snippet(p.line, col)
                 );
             }
@@ -1198,9 +1246,15 @@ fn compile_inner(
             fn visit_ident(&mut self, node: &ast::Ident) {
                 if node.sym.starts_with("$$") { self.0 = true; }
             }
+            fn visit_expr(&mut self, expr: &ast::Expr) {
+                with_compiler_stack(|| expr.visit_children_with(self));
+            }
+            fn visit_stmt(&mut self, stmt: &ast::Stmt) {
+                with_compiler_stack(|| stmt.visit_children_with(self));
+            }
         }
         let mut reserved = Reserved(false);
-        module.visit_with(&mut reserved);
+        with_compiler_stack(|| module.visit_with(&mut reserved));
         ensure!(!reserved.0, "TS_PROGRAM: names beginning with $$ are reserved for the prelude");
     }
     let (leading, trailing) = comments.take_all();
@@ -1230,15 +1284,21 @@ fn compile_inner(
     impl Visit for Declarations {
         fn visit_fn_decl(&mut self, node: &ast::FnDecl) {
             self.0.push(node.clone());
-            node.visit_children_with(self);
+            with_compiler_stack(|| node.visit_children_with(self));
+        }
+        fn visit_expr(&mut self, expr: &ast::Expr) {
+            with_compiler_stack(|| expr.visit_children_with(self));
+        }
+        fn visit_stmt(&mut self, stmt: &ast::Stmt) {
+            with_compiler_stack(|| stmt.visit_children_with(self));
         }
     }
     let mut all_declarations = Declarations(Vec::new());
-    module.visit_with(&mut all_declarations);
+    with_compiler_stack(|| module.visit_with(&mut all_declarations));
     let mut requires = Requires::default();
-    module.visit_with(&mut requires);
+    with_compiler_stack(|| module.visit_with(&mut requires));
     let mut bound = Bound(BTreeSet::new(), BTreeMap::new());
-    module.visit_with(&mut bound);
+    with_compiler_stack(|| module.visit_with(&mut bound));
     let binding_spans = Lrc::new(std::mem::take(&mut bound.1));
     // Node gives every module `module` and `exports`; so does the runtime
     // when the source uses them without declaring its own.
